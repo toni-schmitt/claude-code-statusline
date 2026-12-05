@@ -296,8 +296,8 @@ jobs:
         # The template comes from the commit that was built, not from the tag:
         # a pre-release tag can move meanwhile, and the tap refuses a template
         # that does not contain the tag's current commit.
-        # gh prints the URL of the tap run it starts. The "tap-run:" line is
-        # how `release-kit watch` finds that run in this job's log.
+        # gh prints the URL of the tap run it starts. The "tap-run:" line marks
+        # that run in this job's log, so a release script can follow it.
         run: |
           set -euo pipefail
           gh workflow run update.yml -R toni-schmitt/homebrew-tap \
