@@ -35,6 +35,38 @@ jobs:
           # Nothing in this job needs the token afterwards; not
           # persisting it keeps it out of .git/config.
           persist-credentials: false
+          # Every branch, so the next step can see the default branch.
+          fetch-depth: 0
+
+      # The default branch only changes through reviewed PRs. A tag on any
+      # other commit would release code that no PR brought in.
+      - name: Check that the tag is on the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH"
+
+      # Pushing a tag only needs the GitHub login, which agents also use.
+      # Signing it needs the GPG key as well, and GitHub verifies the
+      # signature against the keys of the account.
+      - name: Check that the tag is signed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          object=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '"\(.object.type) \(.object.sha)"')
+          if [ "${object% *}" != tag ]; then
+            echo "$TAG is not an annotated tag, so it carries no signature" >&2
+            exit 1
+          fi
+          # A pre-release tag can be moved after the run started, so the
+          # signed tag has to point at the commit this run checked out.
+          signed=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/${object#* }" \
+            --jq '"\(.verification.verified) \(.object.sha) \(.tag)"')
+          if [ "$signed" != "true $(git rev-parse HEAD) $TAG" ]; then
+            echo "$TAG is not a verified signed tag of $(git rev-parse HEAD): $signed" >&2
+            exit 1
+          fi
 
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
@@ -212,110 +244,64 @@ jobs:
             dist/SHA256SUMS
           fail_on_unmatched_files: true
           generate_release_notes: true
-          # Any tag with a hyphen is a pre-release by semver: v0.1.0-test.1.
+          # A re-run must not swap the files of a version users may already
+          # have installed; a changed build ships as a new version.
+          overwrite_files: false
+          # Any tag with a hyphen is a pre-release: v2026.12.0-rc.1.
           prerelease: ${{ contains(github.ref_name, '-') }}
 
-  update-tap:
-    name: Update Homebrew tap
-    needs: release
-    # Pre-release tags (v0.1.0-test.1) must never move the formula that real
-    # `brew install` users resolve.
-    if: ${{ !contains(github.ref_name, '-') }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out this repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # Nothing in this job needs the token afterwards; not
-          # persisting it keeps it out of .git/config.
-          persist-credentials: false
-
-      - name: Download tarballs
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Check out the tap
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: toni-schmitt/homebrew-tap
-          token: ${{ secrets.TAP_TOKEN }}
-          path: tap
-          # Required here (unlike the checkouts above): the push at the end of
-          # this job authenticates with these persisted credentials.
-          persist-credentials: true
-          # Push from a full clone rather than the default depth-1 shallow one.
-          # The tap is tiny, and this removes any question of the server
-          # rejecting a shallow push.
-          fetch-depth: 0
-
-      - name: Render the formula
+      # With overwrite_files: false the action skips files that already exist.
+      # If a failed attempt uploaded some files, a re-run with a new build
+      # would publish its checksums next to the old files. This step fails
+      # then, so the tap is never asked. Its two messages tell a mismatch,
+      # which needs a new version, from a failed download, which a re-run fixes.
+      - name: Check the published files
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          version="${TAG#v}"
-          # The version is interpolated into a sed expression delimited by "|"
-          # and ends up inside the formula's URLs, so constrain the tag shape
-          # rather than trusting whatever was pushed.
-          case "$version" in
-            ''|*[!0-9A-Za-z.+-]*)
-              echo "refusing to build a formula from tag '$TAG'" >&2
-              exit 1
-              ;;
-          esac
-
-          # Assign each digest to a variable FIRST. `set -e` does not abort on a
-          # failed command substitution used as an argument, so computing these
-          # inline in the sed call would turn a missing artifact into a silent
-          # sha256 "" that the placeholder guard below cannot detect.
-          mac=$(sha256sum dist/ember-macos-universal.tar.gz | cut -d' ' -f1)
-          x64=$(sha256sum dist/ember-linux-x64.tar.gz | cut -d' ' -f1)
-          arm=$(sha256sum dist/ember-linux-arm64.tar.gz | cut -d' ' -f1)
-          for h in "$mac" "$x64" "$arm"; do
-            if [ "${#h}" -ne 64 ] || [ -n "$(printf '%s' "$h" | tr -d '0-9a-f')" ]; then
-              echo "not a sha256 digest: '$h'" >&2
+          for attempt in 1 2 3; do
+            if gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D published --clobber; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "could not download the published files; re-run this job" >&2
               exit 1
             fi
+            sleep 10
           done
-
-          mkdir -p tap/Formula
-          sed \
-            -e "s|@@VERSION@@|${version}|g" \
-            -e "s|@@SHA_MACOS@@|${mac}|g" \
-            -e "s|@@SHA_LINUX_X64@@|${x64}|g" \
-            -e "s|@@SHA_LINUX_ARM64@@|${arm}|g" \
-            packaging/ember.rb.tmpl > tap/Formula/ember.rb
-
-          if grep -qE '@@[A-Z_]+@@' tap/Formula/ember.rb; then
-            echo "formula still contains unreplaced placeholders" >&2
-            grep -nE '@@[A-Z_]+@@' tap/Formula/ember.rb >&2
+          cd published
+          if ! shasum -a 256 -c SHA256SUMS \
+            || [ "$(ls | grep -vx SHA256SUMS | sort)" != "$(awk '{print $2}' SHA256SUMS | sort)" ]; then
+            echo "the published files do not match SHA256SUMS" >&2
             exit 1
           fi
-          # Every digest must have landed as a real 64-char hex string.
-          if [ "$(grep -cE "^[[:space:]]+sha256 \"[0-9a-f]{64}\"$" tap/Formula/ember.rb)" -ne 4 ]; then
-            echo "formula does not carry four valid sha256 digests" >&2
-            exit 1
-          fi
-          cat tap/Formula/ember.rb
 
-      - name: Commit and push
-        working-directory: tap
+  # The tap fills in the template from the published files, installs the
+  # result on a clean machine and only then publishes it. TAP_TOKEN can run
+  # and manage the tap's workflows but cannot write its files, so this job
+  # never touches them.
+  tap:
+    name: Update the Homebrew tap
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ask toni-schmitt/homebrew-tap to publish this release
         env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
           TAG: ${{ github.ref_name }}
+          # A pre-release only rehearses: the tap checks it and publishes nothing.
+          DRY_RUN: ${{ contains(github.ref_name, '-') }}
+        # gh prints the URL of the tap run it starts. The "tap-run:" line is
+        # how `release-kit watch` finds that run in this job's log.
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # Stage first, then diff the index. `git diff` alone ignores untracked
-          # files, so on the very first release — when the tap has no formula
-          # yet — it would report "no changes" and skip the push, leaving a
-          # green run and a tap that cannot install anything.
-          git add Formula/ember.rb
-          if git diff --cached --quiet; then
-            echo "Formula already up to date; nothing to push."
-            exit 0
+          gh workflow run update.yml -R toni-schmitt/homebrew-tap \
+            -f repo="${GITHUB_REPOSITORY#*/}" -f name=ember -f kind=formula \
+            -f tag="$TAG" -f template_ref="$TAG" -f dry_run="$DRY_RUN" | tee dispatch.out
+          if ! run=$(grep -oE 'https://github[.]com/toni-schmitt/homebrew-tap/actions/runs/[0-9]+' dispatch.out); then
+            echo "the tap was asked, but gh printed no run URL; see https://github.com/toni-schmitt/homebrew-tap/actions" >&2
+            exit 1
           fi
-          git commit -m "ember ${TAG#v}"
-          git push
+          echo "tap-run: $run"
