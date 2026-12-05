@@ -293,13 +293,16 @@ jobs:
           TAG: ${{ github.ref_name }}
           # A pre-release only rehearses: the tap checks it and publishes nothing.
           DRY_RUN: ${{ contains(github.ref_name, '-') }}
+        # The template comes from the commit that was built, not from the tag:
+        # a pre-release tag can move meanwhile, and the tap refuses a template
+        # that does not contain the tag's current commit.
         # gh prints the URL of the tap run it starts. The "tap-run:" line is
         # how `release-kit watch` finds that run in this job's log.
         run: |
           set -euo pipefail
           gh workflow run update.yml -R toni-schmitt/homebrew-tap \
             -f repo="${GITHUB_REPOSITORY#*/}" -f name=ember -f kind=formula \
-            -f tag="$TAG" -f template_ref="$TAG" -f dry_run="$DRY_RUN" | tee dispatch.out
+            -f tag="$TAG" -f template_ref="$GITHUB_SHA" -f dry_run="$DRY_RUN" | tee dispatch.out
           if ! run=$(grep -oE 'https://github[.]com/toni-schmitt/homebrew-tap/actions/runs/[0-9]+' dispatch.out); then
             echo "the tap was asked, but gh printed no run URL; see https://github.com/toni-schmitt/homebrew-tap/actions" >&2
             exit 1
