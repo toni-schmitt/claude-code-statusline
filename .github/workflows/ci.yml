@@ -136,3 +136,24 @@ jobs:
           file dist-x64/ember dist-x64/ember-subagent
           file dist-x64/ember | grep -q 'x86_64' || { echo "osx-x64 publish did not produce an x86_64 binary" >&2; exit 1; }
           file dist-x64/ember-subagent | grep -q 'x86_64' || { echo "osx-x64 subagent is not x86_64" >&2; exit 1; }
+
+  # The only check the main ruleset requires, so adding or renaming jobs above
+  # never touches the ruleset. It has no name: because the check is matched by
+  # name, and a job's check is named after its key when name: is absent.
+  ci:
+    # GitHub counts a skipped required check as passed. Without always(), this
+    # job would be skipped whenever a job it needs fails, and the PR would merge.
+    if: always()
+    needs: [test, mod, aot]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every job above to have passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "a job this one needs ended with: $result" >&2
+              exit 1
+            fi
+          done
